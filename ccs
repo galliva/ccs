@@ -86,7 +86,8 @@ DOW = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
 SORTS = ['date', 'name', 'project']
 FILTERS = ['all', 'pinned', 'live', 'here']
 FILTER_LABEL = {'all': 'all', 'pinned': 'pinned only', 'live': 'open now', 'here': 'this directory'}
-INDEX_VERSION = 5          # bump when scan_file() learns new fields: old cache entries get rescanned
+INDEX_VERSION = 6          # bump when scan_file() learns new fields: old cache entries get rescanned
+LAST_MSG_LOOKBACK = 5000   # dated entries read from the end of a transcript to find its last message
 PROMPT_CAP = 1000          # prompts kept per session for the full-text filter (bounded on purpose)
 PROMPT_CHARS = 500         # characters kept per prompt
 MODEL_RE = re.compile(rb'"model":"([^"<]{1,80})"')
@@ -323,15 +324,42 @@ def last_entries(mm, needle, limit):
         pos = s
 
 
+def iso_epoch(s):
+    """The ISO timestamp of a transcript entry as seconds since the epoch, None when it is not one."""
+    if not isinstance(s, str) or not s:
+        return None
+    try:
+        return dt.datetime.fromisoformat(s.replace('Z', '+00:00')).timestamp()
+    except ValueError:
+        return None
+
+
+def last_message_ts(mm):
+    """When the last message of the conversation was written (user or assistant entry), read from
+    the end of the file. Entries that are not messages (hook summaries, attachments, queue and
+    request records) only count when no message is found within the lookback."""
+    newest_other = None
+    for d in last_entries(mm, b'"timestamp":"', LAST_MSG_LOOKBACK):
+        ts = iso_epoch(d.get('timestamp')) if isinstance(d, dict) else None
+        if ts is None:
+            continue
+        if d.get('type') in ('user', 'assistant'):
+            return ts
+        if newest_other is None or ts > newest_other:
+            newest_other = ts
+    return newest_other
+
+
 def scan_file(path, sid):
     info = dict(id=sid, path=path, cwd=None, branch=None, kind=None, version=None, model=None,
-                first_prompt=None, first_ts=None, last_prompt=None, n_prompts=0, prompts=[],
+                first_prompt=None, first_ts=None, last_ts=None, last_prompt=None, n_prompts=0, prompts=[],
                 first_uuid=None, continued_in=[], title=None, title_src=None, unreadable=False)
     f, mm = open_mm(path)
     if mm is None:
         info['unreadable'] = os.path.getsize(path) > 0 if os.path.exists(path) else True
         return info
     try:
+        info['last_ts'] = last_message_ts(mm)
         # title: the last custom-title entry wins (that is what claude's picker reads), else the last ai-title
         for d in last_entries(mm, b'"type":"custom-title"', 6):
             t = d.get('customTitle') if d.get('type') == 'custom-title' else None
@@ -528,10 +556,26 @@ def is_here(s):
     return bool(cwd) and os.path.realpath(cwd) == CUR_PWD
 
 
+def activity(s):
+    """When the conversation last moved: the time of its last message. This is the date ccs shows
+    and sorts by. The file's mtime is not that: Claude Code sets it to "now" when a session is
+    resumed, whether or not a message follows (claude --resume does it, and opening the desktop
+    app was seen to do it to sessions of its sidebar), so untouched conversations would jump to
+    today. mtime is still what the index cache and the changed-meanwhile checks compare, and the
+    fallback for a transcript with no dated entry."""
+    return s.get('last_ts') or s['mtime']
+
+
+def newest(s):
+    """Sort key for "the most recent of these": by last message, a later file change breaks ties
+    (a fork that has no message of its own yet carries the dates of the history it copied)."""
+    return (activity(s), s['mtime'])
+
+
 # ---------- lineages: forks and daemon worker copies of one conversation ----------
 
 def lineages(sessions, live=()):
-    """id -> {'head': id shown in the list, 'members': [...], 'last': newest mtime, 'workers': {ids}}.
+    """id -> {'head': id shown in the list, 'members': [...], 'last': newest activity, 'workers': {ids}}.
     Two transcripts belong to the same conversation when they start with the same user entry
     (a fork copies the history) or when one says it was 'continued-in' the other (daemon worker).
     The head is the worker that is running right now, if any (the original transcript only
@@ -571,19 +615,20 @@ def lineages(sessions, live=()):
         running = [m for m in members if m['id'] in workers and m['id'] in live]
         live_any = [m for m in members if m['id'] in live]
         cands = running or live_any or [m for m in members if m['id'] not in workers] or members
-        head = max(cands, key=lambda m: m['mtime'])['id']
+        head = max(cands, key=newest)['id']
         originals = [m for m in members if m['id'] not in workers]
-        rec = {'head': head, 'members': sorted(members, key=lambda m: -m['mtime']),
-               'last': max(m['mtime'] for m in members), 'workers': workers & {m['id'] for m in members},
-               'original': max(originals, key=lambda m: m['mtime'])['id'] if originals else head}
+        rec = {'head': head, 'members': sorted(members, key=newest, reverse=True),
+               'last': max(activity(m) for m in members), 'workers': workers & {m['id'] for m in members},
+               'original': max(originals, key=newest)['id'] if originals else head}
         for m in members:
             out[m['id']] = rec
     return out
 
 
-def eff_mtime(s, lin):
+def eff_time(s, lin):
+    """The date of a row: its own last message, or the newest one of the conversation it heads."""
     rec = lin.get(s['id'])
-    return rec['last'] if rec and rec['head'] == s['id'] else s['mtime']
+    return rec['last'] if rec and rec['head'] == s['id'] else activity(s)
 
 
 # ---------- list / header / stats ----------
@@ -606,9 +651,9 @@ def visible_rows(sessions, st, pins, live, lin=None):
     if st['sort'] == 'name':
         key = lambda s: (0 if s['id'] in pins else 1, label(s))
     elif st['sort'] == 'project':
-        key = lambda s: (0 if s['id'] in pins else 1, project_label(s).casefold(), -eff_mtime(s, lin))
+        key = lambda s: (0 if s['id'] in pins else 1, project_label(s).casefold(), -eff_time(s, lin))
     else:  # date; pinned ones alphabetically on top
-        key = lambda s: (0, label(s), 0) if s['id'] in pins else (1, '', -eff_mtime(s, lin))
+        key = lambda s: (0, label(s), 0) if s['id'] in pins else (1, '', -eff_time(s, lin))
     rows.sort(key=key)
     return rows
 
@@ -625,7 +670,7 @@ def cmd_list():
         pin = c('33', '★') if s['id'] in pins else ' '
         lv = c('32', '●') if s['id'] in live else ' '
         here = c('35', '◆') if is_here(s) else ' '
-        date = fit(fmt_date(eff_mtime(s, lin)), 15)
+        date = fit(fmt_date(eff_time(s, lin)), 15)
         pl = project_label(s)
         proj = c(project_color(pl), fit(pl, 18))
         if s.get('title'):
@@ -710,7 +755,7 @@ def cmd_stats():
         a = by_proj.setdefault(p, [0, 0, 0.0])
         a[0] += 1
         a[1] += s['size']
-        a[2] = max(a[2], s['mtime'])
+        a[2] = max(a[2], activity(s))
     total = sum(s['size'] for s in sessions)
     print(c('1', f"{len(sessions)} sessions · {human(total)} · {len(pins)} pinned · {len(live)} open now"))
     print()
@@ -739,7 +784,10 @@ def cmd_preview(sid):
     src = {'custom': 'renamed by you', 'ai': 'automatic title'}.get(s.get('title_src'), 'first prompt')
     status = (c('32', '● open now') + f"  (pid {live['pid']}, {live.get('kind', '')}, {live.get('status', '')})") if live else 'closed'
     all_sessions = build_index()
-    rec = lineages(all_sessions, live_sessions()).get(sid) or {'head': sid, 'members': [s], 'last': s['mtime'], 'workers': set(), 'original': sid}
+    rec = lineages(all_sessions, live_sessions()).get(sid) or {'head': sid, 'members': [s], 'last': activity(s), 'workers': set(), 'original': sid}
+    # the file can be newer than the conversation: closing, resuming or another client touches it
+    touched = [('File touched', fmt_full(s['mtime']) + c('2', '  (nothing said since)'))] \
+        if s['mtime'] - activity(s) >= 60 else []
     for k, v in (('ID', sid),
                  ('Project', s.get('cwd') or os.path.basename(s.get('project_dir', ''))),
                  ('Branch', s.get('branch') or '-'),
@@ -748,7 +796,8 @@ def cmd_preview(sid):
                  ('Claude', s.get('version') or '-'),
                  ('Prompts', str(s.get('n_prompts') or 0)),
                  ('Created', fmt_iso(s.get('first_ts'))),
-                 ('Last activity', fmt_full(s['mtime'])),
+                 ('Last activity', fmt_full(activity(s))),
+                 *touched,
                  ('Size', human(s['size'])),
                  ('Title', src),
                  ('Pinned', 'yes' if sid in pins else 'no'),
@@ -763,7 +812,7 @@ def cmd_preview(sid):
                 role += ', listed'
             running = c('32', ' ● running now') if m['id'] in live_sessions() else ''
             mark = '▸' if m['id'] == sid else ' '
-            print(f"{mark} {fmt_full(m['mtime'])}  {str(m.get('n_prompts') or 0).rjust(3)} prompts  {m['id'][:8]}  {c('2', role)}{running}")
+            print(f"{mark} {fmt_full(activity(m))}  {str(m.get('n_prompts') or 0).rjust(3)} prompts  {m['id'][:8]}  {c('2', role)}{running}")
         print(c('2', 'Forks copy the history up to the branch point. Worker copies are what the daemon runs for'))
         print(c('2', 'you: while one is running it holds the latest messages, the original catches up when it'))
         print(c('2', 'retires, so the running one is listed. ctrl-v shows all of them.'))
@@ -866,7 +915,7 @@ def cmd_rename(sid, new=None):
         f.write(payload)
     quiet_file = os.stat(path).st_size == st.st_size + len(payload)
     if quiet_file:
-        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))  # keep the date ordering unchanged
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))  # a rename is not activity: the file keeps its date
     side = os.path.join(os.path.dirname(path), sid)
     os.makedirs(side, exist_ok=True)
     write_json_atomic(os.path.join(side, 'custom-title.json'), {'customTitle': new})
@@ -976,9 +1025,9 @@ def cmd_prune(args):
     cutoff = time.time() - days * 86400
     lin = lineages(sessions, live)
     cands = [s for s in sessions
-             if s['id'] not in pins and not lineage_live(lin[s['id']], live) and s['mtime'] < cutoff
+             if s['id'] not in pins and not lineage_live(lin[s['id']], live) and activity(s) < cutoff
              and not s.get('unreadable') and (s.get('n_prompts') or 0) <= max_prompts]
-    cands.sort(key=lambda s: s['mtime'])
+    cands.sort(key=activity)
     if not cands:
         print(f"nothing to prune: no unpinned session older than {days} days with ≤ {max_prompts} prompts")
         if not yes:
@@ -989,7 +1038,7 @@ def cmd_prune(args):
     print(c('2', f"(ccs prune --days N --max N changes the thresholds; pinned and open sessions are never touched)"))
     print()
     for s in cands:
-        print(f"  {fmt_full(s['mtime'])}  {str(s.get('n_prompts') or 0).rjust(2)} prompt  "
+        print(f"  {fmt_full(activity(s))}  {str(s.get('n_prompts') or 0).rjust(2)} prompt  "
               f"{fit(project_label(s), 18)}  {squash(s.get('title') or s.get('first_prompt') or '(empty)', 60)}")
     print()
     print(c('2', f"Trash: {TRASH}   (restore with: ccs restore <id>)"))
@@ -1003,7 +1052,7 @@ def cmd_prune(args):
     for s in cands:
         now = by_id.get(s['id'])
         if (now is None or lineage_live(lin[now['id']], live) or now.get('unreadable')
-                or now['mtime'] >= cutoff or (now.get('n_prompts') or 0) > max_prompts):
+                or activity(now) >= cutoff or (now.get('n_prompts') or 0) > max_prompts):
             continue                       # gone, opened, or grown since the list was shown
         trash_session(now, pins)
         moved += 1
@@ -1084,7 +1133,7 @@ def cmd_dedupe(args):
             else:
                 candidates.append(m)
         # newest first; what a copy holds must exist in the transcripts that stay, not in other copies
-        for m in sorted(candidates, key=lambda m: -m['mtime']):
+        for m in sorted(candidates, key=newest, reverse=True):
             staying = set().union(*(uu[r['id']] or set() for r in retained)) if retained else set()
             own = len(uu[m['id']] - staying)
             if own > max_own:
@@ -1097,7 +1146,7 @@ def cmd_dedupe(args):
         print(c('1', f"kept ({len(kept)}):"))
         for m, rec, own, why in kept:
             kind = 'worker' if m['id'] in rec['workers'] else 'fork'
-            print(f"  {fmt_full(m['mtime'])}  {m['id'][:8]}  {kind:6}  {squash(title_of(m), 48):48}  {c('33', why)}")
+            print(f"  {fmt_full(activity(m))}  {m['id'][:8]}  {kind:6}  {squash(title_of(m), 48):48}  {c('33', why)}")
         print(c('2', "  (ccs dedupe --forks N also trashes forks with at most N own messages; x in the list trashes one)"))
         print()
     if not safe:
@@ -1110,7 +1159,7 @@ def cmd_dedupe(args):
     for m, rec, own, _deps in safe:
         kind = 'worker' if m['id'] in rec['workers'] else 'fork'
         extra = f"  ({own} own)" if own else ''
-        print(f"  {fmt_full(m['mtime'])}  {m['id'][:8]}  {kind:6}  → kept {rec['head'][:8]}  {squash(title_of(m), 48)}{extra}")
+        print(f"  {fmt_full(activity(m))}  {m['id'][:8]}  {kind:6}  → kept {rec['head'][:8]}  {squash(title_of(m), 48)}{extra}")
     print(c('2', f"Trash: {TRASH}   (restore with: ccs restore <id>)"))
     if not yes and not confirm('Move them to the trash?'):
         return
@@ -1159,9 +1208,9 @@ def cmd_grep(args):
     if not words:
         sys.exit('ccs: usage: ccs grep <words>')
     sessions = build_index()
-    hits = sorted((s for s in sessions if matches_text(s, words)), key=lambda s: -s['mtime'])
+    hits = sorted((s for s in sessions if matches_text(s, words)), key=newest, reverse=True)
     for s in hits:
-        print(f"{s['id']}  {fmt_full(s['mtime'])}  {fit(project_label(s), 18)}  "
+        print(f"{s['id']}  {fmt_full(activity(s))}  {fit(project_label(s), 18)}  "
               f"{squash(s.get('title') or s.get('first_prompt') or '(empty)', 60)}")
         hit = text_hit(s, words)
         if hit:
@@ -1201,7 +1250,7 @@ def cmd_trash():
         return
     for i in items:
         info = scan_file(i['path'], i['id'])
-        print(f"{i['id']}  {fmt_full(i['mtime'])}  {i['proj'].lstrip('-')[-24:]:24}  "
+        print(f"{i['id']}  {fmt_full(info.get('last_ts') or i['mtime'])}  {i['proj'].lstrip('-')[-24:]:24}  "
               f"{info.get('title') or info.get('first_prompt') or '(empty)'}")
     print()
     aside = trash_aside_count()
@@ -1248,7 +1297,7 @@ def cmd_export(sid, out=None, quiet=False, force=False):
         sys.exit(f"ccs: {out} exists (add --force to overwrite)")
     f, mm = open_mm(s['path'])
     lines = [f"# {title}", '', f"- Session: `{s['id']}`", f"- Project: `{s.get('cwd') or ''}`",
-             f"- Branch: {s.get('branch') or '-'}", f"- Last activity: {fmt_full(s['mtime'])}",
+             f"- Branch: {s.get('branch') or '-'}", f"- Last activity: {fmt_full(activity(s))}",
              f"- Exported: {dt.datetime.now():%d %b %Y %H:%M} with ccs", '', '---', '']
     turns = 0
     if mm:

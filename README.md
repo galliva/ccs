@@ -92,9 +92,17 @@ ccs list | preview <id> | reindex | help
 Claude Code keeps one JSONL transcript per session under
 `~/.claude/projects/<encoded-cwd>/<session-id>.jsonl`. `ccs` indexes them
 (metadata from the first entry, the user prompts for the text filter, the
-last title, the model) and caches the result in `~/.cache/ccs/index.json`, keyed by
-file mtime and size. The first run over a few hundred sessions takes about a
-second, later runs are instant.
+last title, the model, the time of the last message) and caches the result in
+`~/.cache/ccs/index.json`, keyed by file mtime and size. The first run over a few
+hundred sessions takes about a second, later runs are instant.
+
+**Dates** are the time of the last message in the transcript, not the file's
+modification time. Claude Code sets a transcript's mtime to "now" when a session is
+resumed, even if nothing is said afterwards: `claude --resume` does it, and opening
+the desktop app was seen to do the same to sessions listed in its sidebar. Sorting by
+mtime would make conversations you have not touched in weeks jump to today. The list,
+the sort order, `prune`'s age limit and `grep` all use the last message; when the file
+is newer than that, the preview says so on a `File touched` line.
 
 Own files are created private (0700 directories, 0600 files), since the index holds
 excerpts of your prompts.
